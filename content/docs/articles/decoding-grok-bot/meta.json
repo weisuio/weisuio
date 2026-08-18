@@ -1,0 +1,5 @@
+{
+  "title": "Decoding Grok Bot",
+  "defaultOpen": true,
+  "pages": ["message-mechanism", "context-injection", "context-compaction"]
+}
