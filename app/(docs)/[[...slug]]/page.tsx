@@ -12,6 +12,7 @@ import { getMDXComponents } from '@/components/mdx';
 import type { Metadata } from 'next';
 import { createRelativeLink } from 'fumadocs-ui/mdx';
 import { gitConfig } from '@/lib/shared';
+import { getBreadcrumbItems } from 'fumadocs-core/breadcrumb';
 
 export default async function Page(props: PageProps<'/[[...slug]]'>) {
   const params = await props.params;
@@ -53,8 +54,15 @@ export async function generateMetadata(props: PageProps<'/[[...slug]]'>): Promis
   const page = source.getPage(params.slug);
   if (!page) notFound();
 
+  // the group the page sits under — a sidebar separator ("Projects") or a
+  // folder ("Decoding Grok Bot"). Empty for top-level pages like the index.
+  const breadcrumb = getBreadcrumbItems(page.url, source.getPageTree(), {
+    includeSeparator: true,
+  });
+  const group = breadcrumb.at(-1)?.name;
+
   return {
-    title: page.data.title,
+    title: typeof group === 'string' ? `${group} - ${page.data.title}` : page.data.title,
     description: page.data.description,
     openGraph: {
       images: getPageImageUrl(page).url,
