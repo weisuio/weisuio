@@ -3,9 +3,10 @@ title: "Context Injection and Visibility"
 description: "Where prompts get injected, and the four tiers of visibility"
 ---
 
-> Two questions this answers:
-> 1. The prompts that constrain the model's behavior — which role do they actually live in?
-> 2. If they're in the `user` role, why don't they show up in the chat UI?
+This article answers:
+
+- The prompts that constrain the model's behavior — which role do they actually live in?
+- If they're in the `user` role, why don't they show up in the chat UI?
 
 ---
 
@@ -17,7 +18,7 @@ description: "Where prompts get injected, and the four tiers of visibility"
 |---|---|---|
 | What it is | The persisted truth of the conversation, and the UI's only render source | A message array built fresh per request, discarded after |
 | Consumed by | The renderer process (React) | The model (proxied through Cursor's backend) |
-| Structure | `turns[]`, each turn = `userMessage` + `steps[]` | A standard `role`/`content` message list |
+| Structure | A list of turns; each turn is one user message plus its steps | A standard `role`/`content` message list |
 | Produced by | User input plus the model's steps landing on disk | **Built from** the transcript, then layered with injections |
 
 Every `<system_reminder>` injection happens only on the **second** model. None of them are written to the transcript, so the UI isn't "filtering them out at render time" — they **never enter the UI's data source at all**.
@@ -35,7 +36,7 @@ The `SendMessage` constraints aren't "write it into the system prompt once and d
 A standard Zod tool schema, where the `.describe()` text on the `type` enum tells the model what each bubble is for:
 
 ```js
-var SEND_MESSAGE_TYPES = ["text", "attachment", "widget", "cursor-agent", "secret-request"];
+types: text | attachment | widget | cursor-agent | secret-request
 ```
 
 > *"text for chat messages, attachment for actual files or standalone media, widget for an interactive question with selectable options, cursor-agent to reference a Cursor cloud agent by its bcId, secret-request to ask the user for a credential through a secure masked input (never a chat paste)."*
@@ -44,7 +45,7 @@ The tool name constant: `SAND_SEND_MESSAGE_TOOL_NAME = "SendMessage"`.
 
 ### Layer 2: a `<system_reminder>` appended to every user turn
 
-This is where `SEND_MESSAGE_GUIDANCE` lands. The code path:
+This is where the guidance block lands. The path it takes:
 
 ```
 SEND_MESSAGE_GUIDANCE
@@ -59,46 +60,34 @@ The details that matter:
 
 - **Two variants, initial and reminder.** The Project kickoff turn gets the full version; **every subsequent turn re-injects the reminder version**. The constraint isn't stated once — it's refreshed each turn.
 - **Re-injected after compaction.** `formatProjectCompactionPrompt()` ensures the constraint survives when the context gets summarized away.
-- **Conditional.** When `sendMessageEnabled` is false none of it is injected — the same switch that governs whether the tool is exposed at all (see the dual-mode section below).
-- Other reminders flow through the same pipeline: mode reminders (`SwitchModeReminderSnippet`) and the anti-AskQuestion reminder (`processAntiAskQuestionSystemReminder`, gated by the `enableAntiAskQuestionSysReminder` flag).
+- **Conditional.** When the mode flag is off none of it is injected — the same switch that governs whether the tool is exposed at all (see the dual-mode section below).
+- Other reminders flow through the same pipeline: a mode-change reminder, and an anti-AskQuestion reminder gated behind its own feature flag.
 
 ### Layer 3: runtime middleware injection (the important one)
 
-`src/host/runner/send-message-reminder-middleware.ts`. This layer isn't a static prompt — it **inspects the model's behavior before each request and injects a reminder on the spot when the behavior falls short**.
+This layer isn't a static prompt. A middleware sits in front of the inference call and **inspects the model's behavior before each request, injecting a reminder on the spot when the behavior falls short**.
 
 ```js
-var DEFAULT_SEND_MESSAGE_REMINDER_THRESHOLD = 6;
-var DEFAULT_EARLY_RESULT_REMINDER_THRESHOLD = 0;
+silenceThreshold    = 6
+earlyResultThreshold = 0
 
-var SendMessageReminderMiddleware = class extends BaseMiddleware {
-  stream(ctx, invocationId, tools, options) {
-    const messages = this.innerExecutor.getMessages();
-    const lastMessage = messages.at(-1);
-    // last message was already a reminder — don't stack another
-    if (lastMessage !== undefined && isSendMessageReminderMessage(lastMessage)) {
-      return this.innerExecutor.stream(ctx, invocationId, tools, options);
-    }
+// runs immediately before each inference call
+reminderMiddleware(messages):
+    if messages.last is already a reminder:
+        return                                  // don't stack another
 
-    const toolCallsSinceLastSend = countToolCallsSinceLastSendMessage(messages);
+    silent = toolCallsSinceLastDelivery(messages)
 
-    if (toolCallsSinceLastSend > this.threshold) {
-      // silent too long → push for a progress update
-      this.innerExecutor.appendMessages(createSendMessageReminderMessage());
-    } else if (
-      toolCallsSinceLastSend > this.earlyResultThreshold &&
-      hasSendMessageSinceRealTurnStart(messages) &&
-      !hasReminderFiredThisSilentStreak(messages)
-    ) {
-      // already reported once this turn, now back to work → nudge to send results early
-      this.innerExecutor.appendMessages(createEarlyResultReminderMessage());
-    }
+    if silent > silenceThreshold:
+        append(silenceReminder)                 // quiet too long → ask for a progress update
 
-    return this.innerExecutor.stream(ctx, invocationId, tools, options);
-  }
-};
+    else if silent > earlyResultThreshold
+         and alreadyDeliveredThisTurn(messages)
+         and no reminder fired in this streak:
+        append(earlyResultReminder)             // reported once, back at work → send results early
 ```
 
-Note that `appendMessages` targets the **executor** (the inference message list), not the transcript store. That is the technical reason none of this is visible.
+Note that the append targets the **executor** (the inference message list), not the transcript store. That is the technical reason none of this is visible.
 
 #### The two reminder texts
 
@@ -114,7 +103,7 @@ Note that `appendMessages` targets the **executor** (the inference message list)
 > Remember: the user cannot see tool output or your thinking — only SendMessage reaches them. If you have produced a result or finished what they asked, send it now with a SendMessage tool call before continuing or ending the turn. If you are still mid-task, keep working and send the result once you have it.
 > `</system_reminder>`
 
-The same middleware family also carries `DISK_PRESSURE_REMINDER_MESSAGE` (warning the agent off heavy I/O when the cloud sandbox is running out of disk), which shows this is a general "runtime state → prompt reminder" mechanism, not something specific to messaging.
+The same middleware family also carries a disk-pressure reminder, warning the agent off heavy I/O when the cloud sandbox is running out of space, which shows this is a general "runtime state → prompt reminder" mechanism, not something specific to messaging.
 
 #### What the wording reveals
 
@@ -139,12 +128,10 @@ So it borrows the `user` role as a shell, and uses a `<system_reminder>` XML tag
 Injected messages carry a provider-level marker so they can be identified in history later:
 
 ```js
-function createSendMessageReminderMessage() {
-  return {
-    role: "user",
-    content: SEND_MESSAGE_REMINDER_MESSAGE,
-    providerOptions: { cursor: { sandSendMessageReminder: true } }
-  };
+silenceReminder = {
+    role: "user",                                  // borrowed shell
+    content: <the reminder text above>,
+    providerOptions: { cursor: { …reminderMarker } }   // so it can be recognised later
 }
 ```
 
@@ -166,23 +153,22 @@ Put the mechanisms together and the architecture offers four independent visibil
 |---|---|---|---|---|
 | Middleware-injected reminder | ❌ | ❌ | ✅ (this request only) | One-shot behavioral correction, discarded after |
 | `[SAND_HIDDEN_PROMPT]` prefix | ✅ | ❌ | ✅ (persistent) | Instructions the system issues on the user's behalf |
-| `assistantMessage` (plain text) | ✅ | ❌ (expandable in the activity stream) | ✅ | The model's internal thinking |
+| Assistant plain text | ✅ | ❌ (expandable in the activity stream) | ✅ | The model's internal thinking |
 | `SendMessage` tool call | ✅ | ✅ | ✅ | **The only user-visible channel** |
 
 ### The hidden prefix
 
 ```js
-var SAND_HIDDEN_PROMPT_MARKER = "[SAND_HIDDEN_PROMPT]";
+hidden-prompt marker: "[SAND_HIDDEN_PROMPT]"
 ```
 
 The inverse of middleware injection: this content **is** written to the transcript (so the model can see it, it persists, and it stays in effect across turns), but the renderer flags it so the UI doesn't display it:
 
 ```js
-const hidden = rawUserText.startsWith(SAND_HIDDEN_PROMPT_MARKER);
-const userText = stripHiddenMarker(rawUserText);
-if (userText.trim().length > 0) {
-  items.push({ kind: "user", id: ..., text: userText, ...(hidden ? { hidden: true } : {}) });
-}
+hidden = rawText starts with the marker
+text   = rawText without the marker
+if text is non-empty:
+    emit { kind: "user", text, hidden }      // hidden ones are stored but not drawn
 ```
 
 It exists for instructions the system issues on the user's behalf — scheduled triggers, background tasks waking the agent, external event drivers. They need to stay in history for the model to understand context, but shouldn't appear in the chat as something the user said.
@@ -192,18 +178,12 @@ It exists for instructions the system issues on the user's behalf — scheduled 
 The UI derives display items from the transcript, entirely independent of prompt messages:
 
 ```js
-function stepToOutlineItem(step, id) {
-  switch (step.message.case) {
-    case "assistantMessage": return { kind: "assistant-text", id, text };   // thinking, not a bubble
-    case "thinkingMessage":  return { kind: "thinking", id, text, durationMs };
-    case "toolCall": {
-      if (toolCall.tool.case === "sendMessageToolCall") {
-        return { kind: "send-message", id, message };   // ← the only branch that becomes a chat bubble
-      }
-      return { kind: "tool-call", id, name, status, summary };
-    }
-  }
-}
+renderStep(step):
+    assistant text → { kind: "assistant-text" }   // thinking, not a bubble
+    thinking       → { kind: "thinking", durationMs }
+    tool call:
+        if SendMessage → { kind: "send-message" }  // ← the only branch that becomes a chat bubble
+        otherwise      → { kind: "tool-call", name, status, summary }
 ```
 
 ---
@@ -213,16 +193,14 @@ function stepToOutlineItem(step, id) {
 An easy thing to miss: **all of the above is off by default.**
 
 ```js
-function isProjectSendMessageEnabled(state) {
-  return state.isRootProjectConversation === true;
-}
+sendMessageEnabled(state) = state.isRootProjectConversation
 ```
 
 `SendMessage` is only enabled in the **root conversation of a Project**. Two communication paradigms coexist in the app:
 
 | | Ordinary chat | Project conversation |
 |---|---|---|
-| `sendMessageEnabled` | `false` | `true` |
+| Mode flag | off | on |
 | Model text | **is** the reply, streamed directly | demoted to thinking, not displayed |
 | SendMessage tool | not exposed | the only visible channel |
 | Guidance injection | none | every turn, plus dynamic middleware reminders |
@@ -233,7 +211,7 @@ function isProjectSendMessageEnabled(state) {
 - **Synchronous conversation:** the user is waiting for a reply, so streaming text directly is the best experience. Adding a tool would only add a round trip per message.
 - **Asynchronous long tasks:** the agent runs autonomously for tens of minutes and produces a lot of intermediate reasoning; showing all of it would flood the user. Inverting visibility — invisible by default, visible only through an explicit tool call — makes **silence the default** and turns reporting into a deliberate act.
 
-One more hierarchical detail: the condition is `isRootProjectConversation`, so **only the root conversation has the tool**. Subagents and side chats within a Project don't; their output flows back to the parent agent instead. It's the organizational equivalent of "only the account lead may contact the client directly."
+One more hierarchical detail: the condition is that the conversation is a Project's *root*, so **only the root conversation has the tool**. Subagents and side chats within a Project don't; their output flows back to the parent agent instead. It's the organizational equivalent of "only the account lead may contact the client directly."
 
 ---
 
@@ -274,7 +252,7 @@ One more hierarchical detail: the condition is `isRootProjectConversation`, so *
 
 ---
 
-## What's worth borrowing
+## Design lessons
 
 1. **Split the transcript and the prompt messages into two models.** This is the foundation of every visibility control here. Once the UI renders the same array you send to the model, every "hidden injection" has to be patched over with fragile filter rules — and the more you inject, the more you miss.
 
@@ -286,8 +264,4 @@ One more hierarchical detail: the condition is `isRootProjectConversation`, so *
 
 5. **Inverted visibility is the key design for long-running agents.** "Visible by default" suits conversational products; "silent by default, report explicitly" suits autonomous agents. One product can switch per conversation type rather than picking one.
 
-6. **Deduplicate and throttle the reminders themselves.** Guards like `hasReminderFiredThisSilentStreak` and "skip if the last message was already a reminder" keep the reminder traffic from polluting the context and stealing attention.
-
----
-
-*Based on static analysis of the shipped build. Code and text quotations are taken from the v0.16.0 and v0.18.0 artifacts; internals may change between versions.*
+6. **Deduplicate and throttle the reminders themselves.** Guards like "has a reminder already fired in this silent streak" and "skip if the last message was already a reminder" keep the reminder traffic from polluting the context and stealing attention.

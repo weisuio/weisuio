@@ -3,6 +3,14 @@ title: "Context Compaction"
 description: "How the context is compacted and reassembled when it overflows"
 ---
 
+This article answers:
+
+- What triggers compaction, and who writes the summary?
+- What gets compacted away, and what survives untouched?
+- How can information escape compaction entirely?
+
+---
+
 ## The overall picture
 
 Context compaction here isn't a function — it's a six-stage pipeline, and every stage has its own fallback path:
@@ -23,54 +31,45 @@ Three principles run through the whole design:
 
 ## ① The trigger
 
-Two independent signals; either one fires (`shouldStartBackgroundSummarization`).
+Two independent signals; either one fires.
 
 ### Signal A: token fraction
 
 ```js
-var SELF_SUMMARY_CONTEXT_WINDOW_FRACTION = 0.9;
+windowFraction = 0.9
 
-const fractionLimit = Math.floor(tokenDetails.maxTokens * SELF_SUMMARY_CONTEXT_WINDOW_FRACTION);
-const tokenLimit = evalOverrideLimit ?? configTokenLimit ?? fractionLimit;
-return tokenCount >= tokenLimit;
+limit = evalOverride ?? configuredLimit ?? floor(maxTokens * windowFraction)
+fire  = usedTokens >= limit
 ```
 
 The default fires at **90%** of the context window. Priority order: eval override > configured value > the 90% fraction.
 
-The token count prefers the real usage returned by the server (`tokenDetails.usedTokens`), falling back to a local estimate (`estimateTokenCount2`, which includes non-text content) only when that's unavailable.
+The token count prefers the real usage returned by the server (`tokenDetails.usedTokens`), falling back to a local estimate that includes non-text content only when that's unavailable.
 
 ### Signal B: turn ceiling
 
 ```js
-var SELF_SUMMARY_NUM_TURNS = 1000;
+turnCeiling = 1000
 
-function countTurns(messages) {
-  let turnCount = 0;
-  for (const msg of getMessagesToSummarize(messages)) {
-    if (msg.role === "user" && !msg.providerOptions?.cursor?.isSummary) turnCount++;
-  }
-  return turnCount;
-}
+countTurns(messages) =
+    count of user-role messages that are NOT marked as a prior summary
 ```
 
-Note that `countTurns` **only counts genuine user messages** — anything marked `providerOptions.cursor.isSummary` is excluded. This continues the pattern from the injection article: once the system starts inserting things into the conversation, every count-based judgment has to be able to recognize and exclude them.
+Note that the turn count **only counts genuine user messages** — anything marked `providerOptions.cursor.isSummary` is excluded. This continues the pattern from the injection article: once the system starts inserting things into the conversation, every count-based judgment has to be able to recognize and exclude them.
 
 ### Background pre-compaction (avoiding stalls)
 
 Alongside "compact when we hit the line," there's a **compute early, apply later** path:
 
 ```js
-function getBackgroundSummarizationTriggerThreshold(maxTokens, props) {
-  const candidates = [];
-  if (props.unusedTokensThresholdToStartBackgroundSummarization !== undefined)
-    candidates.push(maxTokens - props.unusedTokensThresholdToStartBackgroundSummarization);
-  if (props.unusedPercentTokensThresholdToStartBackgroundSummarization !== undefined)
-    candidates.push(maxTokens * (1 - props.unusedPercentTokensThresholdToStartBackgroundSummarization));
-  return candidates.length ? Math.min(...candidates) : undefined;
-}
+backgroundThreshold(maxTokens, config):
+    candidates = []
+    if config gives an absolute headroom   → candidates.push(maxTokens - headroom)
+    if config gives a percentage headroom  → candidates.push(maxTokens * (1 - pct))
+    return min(candidates)                  // whichever fires earlier
 ```
 
-`shouldStartBackgroundSummarization` (begin computing) and `shouldPersistBackgroundSummarization` (make it take effect) are **two different thresholds**: the summary is generated in the background first, and only swapped into the context once remaining tokens genuinely get tight. That keeps compaction latency out of the user's current turn.
+Starting the computation and letting it take effect are governed by **two different thresholds**: the summary is generated in the background first, and only swapped into the context once remaining tokens genuinely get tight. That keeps compaction latency out of the user's current turn.
 
 The thresholds accept both an absolute form (how many tokens remain) and a percentage form, taking whichever fires **earlier** (`Math.min`).
 
@@ -79,68 +78,56 @@ The thresholds accept both an absolute form (how many tokens remain) and a perce
 ## ② Picking the summarizer: self or external
 
 ```js
-canUseSelfSummary(options) {
-  return this.selfSummarizerFactory !== undefined
-      && (this.canUseSelfSummaryNow?.() ?? true)
-      && options.tools !== undefined
-      && options.extraT !== undefined;
-}
+canSelfSummarize(options) =
+    a self-summarizer exists, is currently allowed, and tool context is present
 
-getSummarizer(stateHandler, interactionListener, config, options) {
-  if (options.forceExternalModel) { config.onExternalSummarizationStart?.(); return this.externalSummarizer; }
-  if (this.canUseSelfSummary(options)) return this.selfSummarizerFactory(...);
-  config.onExternalSummarizationStart?.();
-  return this.externalSummarizer;
-}
+pickSummarizer(options):
+    if forced external        → external
+    if canSelfSummarize       → self
+    otherwise                 → external
 ```
 
 | | `self` | `external` |
 |---|---|---|
 | Who summarizes | **The model currently doing the work** | A dedicated summarizer model |
-| Requires | Tool context (`tools` / `extraT`) available | Nothing |
+| Requires | Tool context available | Nothing |
 | Upside | Keeps implicit understanding; no need to re-explain context | Not bound by the main model's context limit; can use a cheaper model |
-| When | Preferred by default | `forceExternalModel`, or when self is unavailable or fails |
+| When | Preferred by default | Forced by config, or when self is unavailable or fails |
 
-**Failure fallback:** if self-summarization hits `InputTokenLimitError` or `InputTooLargeError`, it automatically falls back to external — self-summarization has to feed the entire conversation back through the main model, so it can overflow on its own.
+**Failure fallback:** if self-summarization hits an input-too-large error, it automatically falls back to external — self-summarization has to feed the entire conversation back through the main model, so it can overflow on its own.
 
 ---
 
 ## ③ Partitioning: preserve the tail verbatim
 
-The core of `partitionMessages` is **scanning backward for the last user message as the split point**:
+The partitioning step works by **scanning backward for the last user message and using it as the split point**:
 
 ```js
-const { systemMessage, userInfoMessage, messagesForSummarization } = prepareMessagesForCompaction(messages);
+// system message and the user-info block are lifted out first and kept as-is
+body = messages minus those two
 
-let splitIndex = -1;
-for (let i = messagesForSummarization.length - 1; i >= 0; i--) {
-  if (messagesForSummarization[i].role === "user") { splitIndex = i; break; }
-}
+split = index of the LAST user-role message in body
 
-const splitGuardThreshold = this.useRelaxedSplitIndexGuard ? 0 : 1;
-if (splitIndex <= splitGuardThreshold || options.fullSummarization) {
-  splitIndex = messagesForSummarization.length;      // summarize everything
-}
+if split is too near the start, or a full compaction was requested:
+    split = end of body                    // summarize everything
 
-const preserveLastUser = this.preserveLastUserMessage && options.fullSummarization !== true;
-const summarizeEnd     = preserveLastUser ? splitIndex + 1 : splitIndex;
-const messagesToSummarize   = messagesForSummarization.slice(0, summarizeEnd);
-let   preservedTailMessages = messagesForSummarization.slice(splitIndex);
+toSummarize   = body[0 .. split]           // one past the split when keeping the last user message
+preservedTail = body[split .. end]         // carried through verbatim
 ```
 
 It produces four categories:
 
 | Partition | Treatment |
 |---|---|
-| `systemMessage` | Extracted separately, **always preserved as-is** |
-| `userInfoMessage` (the `<user_info>` block) | Extracted separately, **always preserved as-is** |
-| `messagesToSummarize` | Compacted into a summary |
-| `preservedTailMessages` | **Preserved verbatim**, never summarized |
-| `skillBlocks` | Collected by `collectAllSkillBlocks()` and re-injected |
+| The system message | Extracted separately, **always preserved as-is** |
+| The `<user_info>` block | Extracted separately, **always preserved as-is** |
+| Everything before the split | Compacted into a summary |
+| The tail after the split | **Preserved verbatim**, never summarized |
+| Skill definition blocks | Collected and re-injected |
 
-**A fallback branch:** if `preserveLastUser` is set but the computed tail comes out empty, it goes back into the to-be-summarized region for the last **non-summary** user message and pulls it into the tail — guaranteeing that "the most recent thing the user said" never exists only in summarized form. Here too, `providerOptions.cursor.isSummary` is used to exclude prior summaries.
+**A fallback branch:** if the preserve-last-user option is on but the computed tail comes out empty, it goes back into the to-be-summarized region for the last **non-summary** user message and pulls it into the tail — guaranteeing that "the most recent thing the user said" never exists only in summarized form. Here too, `providerOptions.cursor.isSummary` is used to exclude prior summaries.
 
-**Why split on a user message:** user messages are a natural semantic boundary. Splitting mid-stream would separate an assistant tool call from its tool result, producing orphaned tool messages — which most model APIs reject outright. There's even a `warnIfPreservedTailShapeInvalid` check specifically for that malformed shape.
+**Why split on a user message:** user messages are a natural semantic boundary. Splitting mid-stream would separate an assistant tool call from its tool result, producing orphaned tool messages — which most model APIs reject outright. There is even a dedicated validation check for that malformed shape.
 
 ---
 
@@ -151,13 +138,11 @@ If the content to be summarized is itself over budget (`MAX_SUMMARIZATION_PROMPT
 ### Valve 1: drop tool noise
 
 ```js
-var TOOL_MESSAGE_DROP_THRESHOLD = 0.25;
+dropThreshold = 0.25
 
-const toolMessageCount = middleMessages.filter(m => m.role === "tool").length;
-if (toolMessageCount > 0 && toolMessageCount / middleMessages.length >= TOOL_MESSAGE_DROP_THRESHOLD) {
-  const kept = middleMessages.filter(m => m.role !== "tool" && !isAssistantToolCallMessage(m));
-  return [...prefixMessages, ...kept, promptMessage];
-}
+if share of tool-role messages >= dropThreshold:
+    drop every tool message AND the assistant messages that issued them
+    // dropped in pairs — half a pair leaves a dangling reference
 ```
 
 When tool messages make up **25% or more**, `tool` messages and their corresponding `assistant` tool-call messages are dropped **as pairs**. Pairing matters — dropping one side leaves a dangling reference.
@@ -169,20 +154,14 @@ The rationale: raw tool output (file contents, command stdout) has low informati
 This is the most elegant piece of the whole mechanism. When space is still short, instead of cutting the oldest content it runs a fair allocation:
 
 ```js
-function computeMaxMinFairAllocations(sizes, totalBudget) {
-  const allocations = new Array(sizes.length).fill(0);
-  const sortedIndices = [...sizes.keys()].sort((a, b) => sizes[a] - sizes[b]);  // smallest first
-  let remainingBudget = totalBudget;
-  let remainingCount = sizes.length;
-
-  for (const idx of sortedIndices) {
-    const fairShare = Math.floor(remainingBudget / remainingCount);
-    allocations[idx] = Math.min(sizes[idx], fairShare);   // small ones take their full size
-    remainingBudget -= allocations[idx];                  // leftover rolls forward
-    remainingCount--;
-  }
-  return allocations;
-}
+fairShares(sizes, budget):
+    visit items smallest first
+    for each:
+        share = budget / itemsRemaining
+        give  = min(itemSize, share)        // small items take their full size
+        budget -= give                      // whatever they didn't use rolls forward
+        itemsRemaining -= 1
+    return the per-item allowances
 ```
 
 **The effect:** small messages are preserved in full, and the budget they don't use rolls forward to the larger ones. Only genuinely oversized messages — say, a tool output that dumped an entire file — get their tops shaved. It avoids one behemoth crowding out dozens of short messages.
@@ -200,12 +179,11 @@ else                                     → truncate and append `[... truncated
 **User messages get privileged treatment:**
 
 ```js
-const truncated = roles[i] === "user"
-  ? truncatePreservingUserQuery(entry, contentAlloc)   // protect the <user_query> block first
-  : entry.slice(0, contentAlloc);
+if the message is user-role → truncate but protect the <user_query> block
+otherwise                   → plain head truncation
 ```
 
-`truncatePreservingUserQuery` lifts out the `<user_query>` block and protects it whole, sacrificing surrounding content like system reminders instead. **The user's own words are the top priority.**
+The user-message truncator lifts out the `<user_query>` block and protects it whole, sacrificing surrounding content like system reminders instead. **The user's own words are the top priority.**
 
 The truncated result is prefixed with a note:
 
@@ -222,7 +200,7 @@ There's also a general-purpose `compactHeadAndTail(value, maxChars)` that trunca
 
 ## ⑤ Generating the summary: four vendor prompts
 
-`compactionMode` is either `"explicit"` or `"beta"` (the latter uses Anthropic's native compaction API). Compaction prompts are split four ways by model vendor.
+The compaction mode is either *explicit* or *beta* (the latter uses Anthropic's native compaction API). Compaction prompts are split four ways by model vendor.
 
 ### ANTHROPIC_COMPACTION_INSTRUCTIONS (the terse one)
 
@@ -259,13 +237,12 @@ Long tasks get compacted many times. Without an explicit inheritance requirement
 
 ### Retrying when the output is too long
 
-```js
-var SHORTER_OUTPUT_RETRY_PROMPT = `
+```
 Additional instruction: Write a shorter summary that focuses on the highest-signal context.
 Avoid long code snippets and avoid unnecessarily exhaustive detail. Prioritize the most recent
 user intent, recent implementation work, and unresolved blockers.
 IMPORTANT: When listing user messages, you do not need to repeat each message verbatim.
-Concisely capture user intent.`;
+Concisely capture user intent.
 ```
 
 When the summary itself overflows, this is appended to the original prompt and the call retried — explicitly relaxing the "list every user message" requirement, which is the single biggest space consumer.
@@ -277,17 +254,10 @@ The inference request carries its own marker, `{ cursor: { inferenceReason: "age
 ## ⑥ Reassembly: making continuation seamless
 
 ```js
-assembleFinalMessages(partitioned, summaryMessage) {
-  return [
-    ...(partitioned.systemMessage   ? [partitioned.systemMessage]   : []),
-    ...(partitioned.userInfoMessage ? [partitioned.userInfoMessage] : []),
-    summaryMessage,
-    ...partitioned.preservedTailMessages
-  ];
-}
+finalMessages = [ systemMessage?, userInfoBlock?, summaryMessage, ...preservedTail ]
 ```
 
-The summary message itself is wrapped by `buildContinuePrompt`:
+The summary message itself is wrapped in a continuation preamble:
 
 ```
 <conversation_summary>
@@ -309,19 +279,15 @@ The second half is entirely anti-pleasantry instruction. By default a model show
 The summary isn't just text; it carries a set of enrichments back into the context:
 
 ```js
-const enrichments = {
-  skillBlocks: partitioned.skillBlocks,
-  todoContent: options.todoContent,
-  currentPlan: options.currentPlan,
-  modePrompt: options.modePrompt,
-  projectRootPrompt: options.projectRootPrompt,
-  automationTriggerContext: options.automationTriggerContext,
-  agentTranscriptsFolder: options.agentTranscriptsFolder,
-  conversationId: options.conversationId
-};
+// re-attached to the summary, because these are state rather than history
+enrichments = {
+    skill blocks, todo list, current plan, mode prompt,
+    project-root prompt, automation trigger context,
+    transcripts folder, conversation id
+}
 ```
 
-`projectRootPrompt` is exactly how the `SendMessage` guidance from the previous article takes effect again after compaction (`formatProjectCompactionPrompt`).
+The project-root prompt is exactly how the `SendMessage` guidance from the previous article takes effect again after compaction.
 
 **This is a general principle: anything that must always be in effect cannot rely on its original copy surviving in history — it has to be re-injected after compaction.** The todo list, the current plan, and the mode prompt are the same. They're state, not history.
 
@@ -351,37 +317,39 @@ Every stage of the pipeline has a backstop; no single step can fail compaction o
 | Stage | Failure case | Fallback |
 |---|---|---|
 | Pick summarizer | self unavailable (no tool context) | Switch to external |
-| Generate summary | self hits `InputTokenLimitError` / `InputTooLargeError` | Switch to external |
+| Generate summary | self overflows its own input limit | Switch to external |
 | Input too large | Tool messages ≥ 25% | Drop tool + assistant tool-call messages in pairs |
 | Input still too large | Over 3.2M characters | Max-min fair allocation truncation |
 | Allocation too small | Under 200 characters | Drop the message, mark it |
-| Output too long | Summary itself overflows | Append `SHORTER_OUTPUT_RETRY_PROMPT` and retry |
-| Bad partition | Malformed tail shape (orphaned tool messages) | `warnIfPreservedTailShapeInvalid` warning |
+| Output too long | Summary itself overflows | Append a shorter-summary instruction and retry |
+| Bad partition | Malformed tail shape (orphaned tool messages) | Shape-validation warning |
 | Backstop window | — | `DEFAULT_DETERMINISTIC_FALLBACK_WINDOW_RATIO = 0.02` |
 
-The `compactionStatus` metric is tagged by `{ outcome, errorKind }`, so observability covers every failure type.
+The compaction status metric is tagged by outcome and error kind, so observability covers every failure type.
 
 ---
 
-## Key constants
+## Key settings
 
-| Constant | Value | Meaning |
-|---|---|---|
-| `SELF_SUMMARY_CONTEXT_WINDOW_FRACTION` | `0.9` | Compaction fires at 90% of the context window |
-| `SELF_SUMMARY_NUM_TURNS` | `1000` | Genuine user turn ceiling (summaries excluded) |
-| `MAX_SUMMARIZATION_PROMPT_CHARS` | `3,200,000` | Compaction input character cap |
-| `SAND_SUMMARIZATION_MAX_PROMPT_CHARS` | `2,800,000` | Stricter Sand-side cap |
-| `MIN_SUMMARIZATION_PROMPT_CHARS` | `50,000` | Compaction input floor |
-| `DEFAULT_MIN_USEFUL_CHARS` | `200` | Below this allocation, a message is dropped whole |
-| `TOOL_MESSAGE_DROP_THRESHOLD` | `0.25` | Tool message share above which pairs get dropped |
-| `MIN_ANTHROPIC_COMPACTION_INPUT_TOKENS` | `50,000` | Minimum input for native compaction |
-| `COMPACT_USER_MESSAGE_MAX_TOKENS` | `10,000` | Per-user-message compaction cap |
-| `DEFAULT_DETERMINISTIC_FALLBACK_WINDOW_RATIO` | `0.02` | Deterministic fallback window ratio |
-| `INPUT_TOKENS_WARN_THRESHOLD` | `900,000` | Input token warning line (implying a 1M window) |
+| Setting | Value |
+|---|---|
+| Context-window fraction that triggers compaction | `0.9` |
+| Genuine user-turn ceiling (summaries excluded) | `1000` |
+| Compaction input character cap | `3,200,000` |
+| Stricter product-side cap | `2,800,000` |
+| Compaction input floor | `50,000` |
+| Allocation below which a message is dropped whole | `200` chars |
+| Tool-message share above which pairs get dropped | `0.25` |
+| Minimum input for native compaction | `50,000` tokens |
+| Per-user-message compaction cap | `10,000` tokens |
+| Deterministic fallback window ratio | `0.02` |
+| Input-token warning line (implying a 1M window) | `900,000` |
+
+These are the defaults; several can be overridden by server-side config or by evaluation overrides.
 
 ---
 
-## What's worth borrowing
+## Design lessons
 
 1. **Preserve the tail verbatim, and split on user message boundaries.** Recent conversation shouldn't be summarized — summaries are inherently lossy, and what just happened is exactly what needs to be precise. Splitting on user messages is both a semantic boundary and protection against orphaning assistant/tool pairs.
 
@@ -389,7 +357,7 @@ The `compactionStatus` metric is tagged by `{ outcome, errorKind }`, so observab
 
 3. **When space runs short, allocate fairly rather than cutting chronologically.** Max-min fair allocation only shaves the oversized messages and keeps every small one. Cutting chronologically wipes out early context wholesale — and size doesn't correlate with importance.
 
-4. **The user's own words get top priority.** `truncatePreservingUserQuery` sacrifices system reminders to protect the `<user_query>` block.
+4. **The user's own words get top priority.** The truncator sacrifices system reminders to protect the `<user_query>` block.
 
 5. **Re-inject constraints that must always hold.** Behavioral rules, todos, and the current plan are **state**, not **history**; you can't count on them surviving inside a historical copy.
 
@@ -402,8 +370,3 @@ The `compactionStatus` metric is tagged by `{ outcome, errorKind }`, so observab
 9. **Compaction prompts need forged-user-message defenses.** State plainly that only user-role turns count as user messages and that assistant text shaped like a user turn is model-generated — otherwise the model can launder its own inventions into "the user confirmed this."
 
 10. **Every step needs a fallback.** A failed compaction breaks the whole task, which costs far more than a lower-quality summary. Nothing in this implementation is fail-and-give-up.
-
----
-
-*Based on static analysis of the shipped build. Code and text quotations are taken from the v0.16.0 and v0.18.0 artifacts; internals may change between versions.*
-*Constants shown are the defaults found in the artifacts; some can be overridden by server config or eval overrides.*
