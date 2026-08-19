@@ -18,9 +18,9 @@ export const nonPageRoutes = [
   docsImageRoute,
 ];
 
-// fill this with your actual GitHub info, for example:
+// used to build the "Edit on GitHub" link on each page
 export const gitConfig = {
-  user: 'fuma-nama',
-  repo: 'fumadocs',
+  user: 'weisuio',
+  repo: 'weisuio',
   branch: 'main',
 };
