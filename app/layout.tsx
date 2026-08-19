@@ -2,13 +2,14 @@ import { RootProvider } from 'fumadocs-ui/provider/next';
 import './global.css';
 import { Inter } from 'next/font/google';
 import type { Metadata } from 'next';
-import { appName } from '@/lib/shared';
+import { appName, siteUrl } from '@/lib/shared';
 
 const inter = Inter({
   subsets: ['latin'],
 });
 
 export const metadata: Metadata = {
+  metadataBase: new URL(siteUrl),
   title: {
     // `template` wraps titles set by child segments, `default` covers the rest
     template: `%s | ${appName}`,
