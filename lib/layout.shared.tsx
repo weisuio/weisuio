@@ -20,7 +20,15 @@ export function baseOptions(): BaseLayoutProps {
   return {
     nav: {
       // JSX supported
-      title: appName,
+      title: (
+        <>
+          {/* matches the emoji favicon in app/icon.svg */}
+          <span aria-hidden className="text-lg leading-none">
+            📟
+          </span>
+          {appName}
+        </>
+      ),
     },
     themeSwitch: {
       enabled: false,
