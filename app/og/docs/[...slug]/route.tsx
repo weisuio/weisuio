@@ -1,8 +1,10 @@
 import { getPageImageUrl, source } from '@/lib/source';
 import { notFound } from 'next/navigation';
 import { ImageResponse } from 'next/og';
-import { generate as DefaultImage } from 'fumadocs-ui/og';
-import { appName } from '@/lib/shared';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+const bg = `data:image/jpeg;base64,${readFileSync(join(process.cwd(), 'assets/og-bg.jpg')).toString('base64')}`;
 
 export const revalidate = false;
 
@@ -12,15 +14,36 @@ export async function GET(_req: Request, { params }: RouteContext<'/og/docs/[...
   if (!page) notFound();
 
   return new ImageResponse(
-    <DefaultImage
-      title={page.data.title}
-      description={page.data.description}
-      site={appName}
-      // defaults are pink; `primaryColor` is the dashed rule + bottom bar,
-      // `primaryTextColor` is the icon and the site name
-      primaryColor="rgba(255,255,255,0.3)"
-      primaryTextColor="rgb(255,255,255)"
-    />,
+    <div
+      style={{
+        display: 'flex',
+        flexDirection: 'column',
+        justifyContent: 'center',
+        width: '100%',
+        height: '100%',
+        color: 'white',
+        padding: '4rem',
+        backgroundColor: '#0c0c0c',
+      }}
+    >
+      <img
+        src={bg}
+        width={1200}
+        height={630}
+        style={{ position: 'absolute', top: 0, left: 0, objectFit: 'cover', opacity: 0.3 }}
+      />
+      <p style={{ fontWeight: 800, fontSize: '82px', margin: 0 }}>{page.data.title}</p>
+      <p
+        style={{
+          fontSize: '40px',
+          color: 'rgba(240,240,240,0.8)',
+          margin: 0,
+          marginTop: '16px',
+        }}
+      >
+        {page.data.description}
+      </p>
+    </div>,
     {
       width: 1200,
       height: 630,
